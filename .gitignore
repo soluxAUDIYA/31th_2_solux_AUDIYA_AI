@@ -1,0 +1,28 @@
+# 비밀값
+.env
+.env.*
+!.env.example
+
+# AI 허브 데이터 (절대 올리지 않기)
+data/
+*.wav
+*.zip
+*.tar
+*.part*
+*.csv
+
+# 모델 파일 (AI 허브 약관 확인 전까지 제외)
+*.onnx
+*.pt
+*.pth
+*.joblib
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
