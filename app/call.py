@@ -1,0 +1,148 @@
+import asyncio
+import base64
+import json
+import logging
+
+import httpx
+from fastapi import WebSocket, WebSocketDisconnect
+from websockets.exceptions import ConnectionClosed
+
+from app.backend import BackendClient
+from app.realtime import Usage, session_update
+from app.ticket import Ticket
+
+log = logging.getLogger("audiya.call")
+
+SETUP_TIMEOUT_SECONDS = 10
+
+
+# 통화 한 건: 설정 조회 -> OpenAI 연결 -> 음성 중계 -> 종료 보고
+# 음성, 전사, 페르소나 프롬프트, 안전 설정은 로그에 남기지 않는다
+async def run_call(app_ws: WebSocket, ticket: Ticket, backend: BackendClient, connect_realtime) -> None:
+    session_id = ticket.ai_call_session_id
+    try:
+        context = await backend.get_context(session_id)
+    except (httpx.HTTPError, KeyError, ValueError) as e:
+        status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+        log.warning("통화 설정 조회 실패: aiCallSessionId=%s status=%s", session_id, status)
+        await _finish_app(app_ws, {"type": "error", "code": "CONTEXT_UNAVAILABLE"})
+        # 이미 끝났거나 없는 통화는 보고하지 않는다
+        if status not in (404, 409):
+            await backend.complete(session_id, "ERROR", Usage().as_report())
+        return
+
+    usage = Usage()
+    reason = "ERROR"
+    openai_ws = None
+    try:
+        async with asyncio.timeout(SETUP_TIMEOUT_SECONDS):
+            openai_ws = await connect_realtime(context["model"])
+            await openai_ws.send(session_update(context["persona"]))
+            await _wait_session_updated(openai_ws)
+            # 전화를 받은 것처럼 AI가 먼저 말한다
+            await openai_ws.send(json.dumps({"type": "response.create"}))
+        await app_ws.send_json({"type": "ready"})
+
+        limit = min(ticket.max_duration_seconds, context["maxDurationSeconds"])
+        reason = await _relay(app_ws, openai_ws, usage, limit)
+    except WebSocketDisconnect:
+        reason = "DISCONNECTED"
+    except Exception as e:
+        # 예외 메시지에는 주고받은 내용이 섞일 수 있어 종류만 남긴다
+        log.warning("통화 중 오류: aiCallSessionId=%s error=%s", session_id, type(e).__name__)
+    finally:
+        if openai_ws is not None:
+            await openai_ws.close()
+        await _finish_app(app_ws, {"type": "closed", "reason": reason})
+        await backend.complete(session_id, reason, usage.as_report())
+
+
+async def _wait_session_updated(openai_ws) -> None:
+    async for raw in openai_ws:
+        event = json.loads(raw)
+        if event.get("type") == "session.updated":
+            return
+        if event.get("type") == "error":
+            _log_openai_error(event)
+            break
+    raise RuntimeError("session setup failed")
+
+
+# 양방향 중계를 하다가 어느 한쪽이 끝나거나 시간이 다 되면 종료 사유를 돌려준다
+async def _relay(app_ws: WebSocket, openai_ws, usage: Usage, limit_seconds: int) -> str:
+    tasks = [
+        asyncio.create_task(_app_to_openai(app_ws, openai_ws)),
+        asyncio.create_task(_openai_to_app(openai_ws, app_ws, usage)),
+    ]
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=limit_seconds, return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            return "TIME_LIMIT"
+        # 앱이 보낸 종료 신호를 OpenAI 쪽 오류보다 먼저 본다
+        finished = tasks[0] if tasks[0] in done else tasks[1]
+        return finished.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _app_to_openai(app_ws: WebSocket, openai_ws) -> str:
+    while True:
+        message = await app_ws.receive()
+        if message["type"] == "websocket.disconnect":
+            return "DISCONNECTED"
+        audio = message.get("bytes")
+        if audio:
+            try:
+                await openai_ws.send(json.dumps({
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(audio).decode("ascii"),
+                }))
+            except ConnectionClosed:
+                return "ERROR"
+        elif _is_end(message.get("text")):
+            return "USER_END"
+
+
+async def _openai_to_app(openai_ws, app_ws: WebSocket, usage: Usage) -> str:
+    try:
+        async for raw in openai_ws:
+            event = json.loads(raw)
+            kind = event.get("type")
+            if kind == "response.output_audio.delta":
+                await app_ws.send_bytes(base64.b64decode(event["delta"]))
+            elif kind == "input_audio_buffer.speech_started":
+                # 사용자가 말을 끊었으므로 앱은 재생 중인 소리를 멈춘다
+                await app_ws.send_json({"type": "interrupt"})
+            elif kind == "response.done":
+                usage.add(event)
+            elif kind == "error":
+                _log_openai_error(event)
+    except ConnectionClosed:
+        pass
+    except (WebSocketDisconnect, RuntimeError):
+        return "DISCONNECTED"
+    # 앱보다 OpenAI가 먼저 끊으면 정상 종료가 아니다
+    return "ERROR"
+
+
+def _is_end(text: str | None) -> bool:
+    try:
+        return json.loads(text or "")["type"] == "end"
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def _log_openai_error(event: dict) -> None:
+    error = event.get("error") or {}
+    log.warning("OpenAI 오류: type=%s code=%s", error.get("type"), error.get("code"))
+
+
+# 앱이 이미 끊었으면 아무것도 하지 않는다
+async def _finish_app(app_ws: WebSocket, message: dict) -> None:
+    try:
+        await app_ws.send_json(message)
+        await app_ws.close()
+    except (WebSocketDisconnect, RuntimeError):
+        pass
