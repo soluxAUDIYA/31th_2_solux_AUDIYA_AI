@@ -122,6 +122,7 @@ async def _openai_to_app(openai_ws, app_ws: WebSocket, usage: Usage) -> str:
                 await app_ws.send_json({"type": "interrupt"})
             elif kind == "response.done":
                 usage.add(event)
+                _log_failed_response(event)
             elif kind == "error":
                 _log_openai_error(event)
     except ConnectionClosed:
@@ -164,6 +165,13 @@ def _is_end(text: str | None) -> bool:
 def _log_openai_error(event: dict) -> None:
     error = event.get("error") or {}
     log.warning("OpenAI 오류: type=%s code=%s", error.get("type"), error.get("code"))
+
+
+# 한도 초과 등으로 응답 생성에 실패하면 error가 아니라 response.done으로 온다
+def _log_failed_response(event: dict) -> None:
+    response = event.get("response") or {}
+    if response.get("status") == "failed":
+        _log_openai_error(response.get("status_details") or {})
 
 
 # 앱이 이미 끊었으면 아무것도 하지 않는다

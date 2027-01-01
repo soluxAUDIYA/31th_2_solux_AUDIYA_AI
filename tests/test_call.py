@@ -244,3 +244,22 @@ def test_ticket_is_hidden_in_access_log(name):
     line = AccessFormatter().format(record)
     assert "secret.value" not in line
     assert "a=1" in line
+
+
+def test_long_address_does_not_stall_log_filter():
+    import logging
+
+    record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                               ("127.0.0.1", "GET", "/" + "a" * 64000, "1.1", 404), None)
+    started = time.perf_counter()
+    TicketRedactor().filter(record)
+    assert time.perf_counter() - started < 1
+
+
+def test_failed_response_is_logged_without_message(caplog):
+    from app.call import _log_failed_response
+
+    _log_failed_response({"response": {"status": "failed", "status_details": {
+        "error": {"type": "insufficient_quota", "code": "quota", "message": "secret detail"}}}})
+    assert "insufficient_quota" in caplog.text
+    assert "secret detail" not in caplog.text

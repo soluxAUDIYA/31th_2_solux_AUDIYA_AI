@@ -15,7 +15,8 @@ from app.ticket import TicketError, TicketVerifier
 
 # 접속 주소의 티켓이 서버 로그에 남지 않게 가린다
 class TicketRedactor(logging.Filter):
-    PARAMETER = re.compile(r"([^?&=\s\"]+)=([^&\s\"]+)")
+    # 이름은 구분자 바로 뒤에서만 찾는다. 글자마다 다시 찾으면 긴 주소에서 서버가 멈춘다
+    PARAMETER = re.compile(r"(?<![^?&=\s\"])([^?&=\s\"]+)=([^&\s\"]+)")
 
     def filter(self, record: logging.LogRecord) -> bool:
         # uvicorn 접속 로그 포맷터가 args를 풀어 쓰므로, args의 개수와 순서는 그대로 두고 문자열만 바꾼다
