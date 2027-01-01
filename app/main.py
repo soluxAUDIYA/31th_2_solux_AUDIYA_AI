@@ -1,13 +1,16 @@
+import hmac
 import logging
 import re
 from contextlib import asynccontextmanager
 from functools import partial
+from typing import Literal
 from urllib.parse import unquote_plus
 
-from fastapi import FastAPI, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from pydantic import BaseModel
 
 from app.backend import BackendClient
-from app.call import run_call
+from app.call import ActiveCalls, run_call
 from app.config import load_config
 from app.realtime import connect_openai
 from app.ticket import TicketError, TicketVerifier
@@ -42,6 +45,8 @@ async def lifespan(app: FastAPI):
     for name in ("uvicorn.error", "uvicorn.access"):
         logging.getLogger(name).addFilter(TicketRedactor())
     app.state.tickets = TicketVerifier(config.ticket_secret)
+    app.state.internal_api_key = config.internal_api_key
+    app.state.calls = ActiveCalls()
     app.state.backend = BackendClient(config.spring_base_url, config.internal_api_key)
     app.state.connect_realtime = partial(connect_openai, config.realtime_url, config.openai_api_key)
     yield
@@ -57,6 +62,23 @@ def health():
     return {"status": "ok"}
 
 
+# /internal/** 은 백엔드만 호출한다
+def verify_internal_key(request: Request, x_internal_key: str = Header("")) -> None:
+    # 비교 시간으로 키를 추측할 수 없게 compare_digest를 쓴다
+    if not hmac.compare_digest(x_internal_key.encode(), request.app.state.internal_api_key.encode()):
+        raise HTTPException(status_code=401)
+
+
+class CloseRequest(BaseModel):
+    reason: Literal["USER_END", "TRIP_END", "DISCONNECTED"]
+
+
+# 통화 강제 종료. 없거나 이미 끝난 통화도 200 (백엔드가 여러 번 불러도 된다)
+@app.post("/internal/ai-calls/{ai_call_session_id}/close", dependencies=[Depends(verify_internal_key)])
+async def close_call(ai_call_session_id: int, body: CloseRequest, request: Request):
+    return {"closed": request.app.state.calls.close(ai_call_session_id, body.reason)}
+
+
 # 앱은 백엔드가 준 wsUrl에 ?ticket=을 붙여 접속한다
 @app.websocket("/ws/ai-calls/{ai_call_session_id}")
 async def ai_call(websocket: WebSocket, ai_call_session_id: int, ticket: str = ""):
@@ -67,4 +89,5 @@ async def ai_call(websocket: WebSocket, ai_call_session_id: int, ticket: str = "
         await websocket.close(code=1008)
         return
     await websocket.accept()
-    await run_call(websocket, verified, websocket.app.state.backend, websocket.app.state.connect_realtime)
+    await run_call(websocket, verified, websocket.app.state.backend,
+                   websocket.app.state.connect_realtime, websocket.app.state.calls)
