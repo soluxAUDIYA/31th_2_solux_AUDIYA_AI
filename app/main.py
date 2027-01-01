@@ -2,6 +2,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from functools import partial
+from urllib.parse import unquote_plus
 
 from fastapi import FastAPI, WebSocket
 
@@ -14,14 +15,24 @@ from app.ticket import TicketError, TicketVerifier
 
 # 접속 주소의 티켓이 서버 로그에 남지 않게 가린다
 class TicketRedactor(logging.Filter):
-    PATTERN = re.compile(r"ticket=[^&\s\"]+")
+    PARAMETER = re.compile(r"([^?&=\s\"]+)=([^&\s\"]+)")
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn 접속 로그 포맷터가 args를 풀어 쓰므로, args의 개수와 순서는 그대로 두고 문자열만 바꾼다
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._redact(arg) if isinstance(arg, str) else arg for arg in record.args)
+        # 문구 자체에 티켓이 적힌 경우
         message = record.getMessage()
-        if "ticket=" in message:
-            record.msg = self.PATTERN.sub("ticket=***", message)
+        redacted = self._redact(message)
+        if redacted != message:
+            record.msg = redacted
             record.args = ()
         return True
+
+    # 이름이 %74icket처럼 인코딩돼 있어도 서버는 ticket으로 읽으므로, 풀어서 비교한다
+    def _redact(self, text: str) -> str:
+        return self.PARAMETER.sub(
+            lambda m: f"{m[1]}=***" if unquote_plus(m[1]) == "ticket" else m[0], text)
 
 
 @asynccontextmanager

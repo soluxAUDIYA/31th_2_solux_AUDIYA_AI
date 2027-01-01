@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 
@@ -14,6 +15,8 @@ from app.ticket import Ticket
 log = logging.getLogger("audiya.call")
 
 SETUP_TIMEOUT_SECONDS = 10
+# 통화를 끝낸 뒤 마지막 응답의 사용량을 기다리는 최대 시간
+USAGE_DRAIN_TIMEOUT_SECONDS = 2
 
 
 # 통화 한 건: 설정 조회 -> OpenAI 연결 -> 음성 중계 -> 종료 보고
@@ -51,9 +54,11 @@ async def run_call(app_ws: WebSocket, ticket: Ticket, backend: BackendClient, co
         # 예외 메시지에는 주고받은 내용이 섞일 수 있어 종류만 남긴다
         log.warning("통화 중 오류: aiCallSessionId=%s error=%s", session_id, type(e).__name__)
     finally:
-        if openai_ws is not None:
-            await openai_ws.close()
+        # 앱은 바로 끊고, 사용량은 그 뒤에 마저 모은다
         await _finish_app(app_ws, {"type": "closed", "reason": reason})
+        if openai_ws is not None:
+            await _drain_usage(openai_ws, usage)
+            await openai_ws.close()
         await backend.complete(session_id, reason, usage.as_report())
 
 
@@ -125,6 +130,28 @@ async def _openai_to_app(openai_ws, app_ws: WebSocket, usage: Usage) -> str:
         return "DISCONNECTED"
     # 앱보다 OpenAI가 먼저 끊으면 정상 종료가 아니다
     return "ERROR"
+
+
+# 생성 중인 응답을 취소하고, 아직 읽지 않은 response.done의 토큰을 더한다
+# 이벤트는 순서대로 오므로, 취소에 대한 답이 오면 그 앞의 이벤트는 모두 읽은 것이다
+async def _drain_usage(openai_ws, usage: Usage) -> None:
+    try:
+        async with asyncio.timeout(USAGE_DRAIN_TIMEOUT_SECONDS):
+            # OpenAI가 이미 끊었어도 받아 둔 이벤트는 읽는다
+            with contextlib.suppress(ConnectionClosed):
+                await openai_ws.send(json.dumps({"type": "response.cancel"}))
+            async for raw in openai_ws:
+                event = json.loads(raw)
+                if event.get("type") == "response.done":
+                    usage.add(event)
+                    details = (event.get("response") or {}).get("status_details") or {}
+                    if details.get("reason") == "client_cancelled":
+                        return
+                elif (event.get("type") == "error"
+                      and (event.get("error") or {}).get("code") == "response_cancel_not_active"):
+                    return
+    except (TimeoutError, ConnectionClosed, ValueError):
+        pass
 
 
 def _is_end(text: str | None) -> bool:

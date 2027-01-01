@@ -20,6 +20,7 @@ from websockets.exceptions import ConnectionClosed
 
 SAMPLE_RATE = 24000
 BLOCK_FRAMES = 2400  # 0.1초
+CLOSE_WAIT_SECONDS = 5  # 끊은 뒤 서버의 closed를 기다리는 최대 시간
 
 
 # 받은 AI 음성을 모아 두고 스피커가 가져간다
@@ -67,7 +68,7 @@ async def talk(url: str, seconds: int) -> None:
         if os.read(sys.stdin.fileno(), 1024):
             loop.call_soon_threadsafe(hang_up.set)
 
-    async with connect(url, max_size=None) as ws:
+    async with connect(url, max_size=None, close_timeout=CLOSE_WAIT_SECONDS) as ws:
         async def send():
             await ready.wait()
             while True:
@@ -87,18 +88,26 @@ async def talk(url: str, seconds: int) -> None:
                 elif event["type"] in ("closed", "error"):
                     return
 
-        async def end():
+        async def end(sending: asyncio.Task):
             try:
                 await asyncio.wait_for(hang_up.wait(), seconds)
             except TimeoutError:
                 print(f"{seconds}초가 지나 끊습니다.")
-            await ws.send(json.dumps({"type": "end"}))
+            # 서버가 답하지 않아도 마이크 전송은 바로 멈추고 정해진 시간 뒤에 끊는다
+            sending.cancel()
+            try:
+                await asyncio.wait_for(ws.send(json.dumps({"type": "end"})), CLOSE_WAIT_SECONDS)
+                await asyncio.sleep(CLOSE_WAIT_SECONDS)
+            except (TimeoutError, ConnectionClosed):
+                pass
+            await ws.close()
 
         audio = {"samplerate": SAMPLE_RATE, "channels": 1, "dtype": "int16", "blocksize": BLOCK_FRAMES}
         with sd.RawInputStream(callback=on_microphone, **audio), sd.RawOutputStream(callback=speaker.callback, **audio):
             print(f"통화 중입니다. Enter를 누르면 끊습니다. (최대 {seconds}초)")
             threading.Thread(target=wait_for_enter, daemon=True).start()
-            tasks = [asyncio.create_task(send()), asyncio.create_task(end())]
+            sending = asyncio.create_task(send())
+            tasks = [sending, asyncio.create_task(end(sending))]
             try:
                 await receive()
             except ConnectionClosed:

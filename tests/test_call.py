@@ -31,6 +31,7 @@ class FakeOpenAI:
         self.sent = []
         self.closed = False
         self.queue = asyncio.Queue()
+        self.generating = False  # True면 취소를 받을 때까지 끝나지 않는 응답이 있다
 
     async def send(self, raw):
         event = json.loads(raw)
@@ -42,6 +43,14 @@ class FakeOpenAI:
             await self.queue.put({"type": "response.done", "response": {"usage": {
                 "input_token_details": {"audio_tokens": 10, "text_tokens": 1},
                 "output_token_details": {"audio_tokens": 20, "text_tokens": 2}}}})
+
+        if event["type"] == "response.cancel":
+            if self.generating:
+                await self.queue.put({"type": "response.done", "response": {
+                    "status_details": {"reason": "client_cancelled"},
+                    "usage": {"output_token_details": {"audio_tokens": 7}}}})
+            else:
+                await self.queue.put({"type": "error", "error": {"code": "response_cancel_not_active"}})
 
     async def close(self):
         self.closed = True
@@ -141,6 +150,15 @@ def test_audio_is_relayed_and_usage_reported(server):
     assert server.openai.sent[2]["audio"] == base64.b64encode(b"\x01\x02").decode()
 
 
+def test_usage_of_unfinished_response_is_reported(server):
+    server.openai.generating = True
+    with connect(server, make_ticket()) as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_json({"type": "end"})
+        assert ws.receive_json() == {"type": "closed", "reason": "USER_END"}
+    assert wait_report(server)["audioOutputTokens"] == 7
+
+
 def test_time_limit(server):
     with connect(server, make_ticket(max_duration=1)) as ws:
         assert ws.receive_json() == {"type": "ready"}
@@ -205,3 +223,17 @@ def test_persona_is_added_to_default_prompt():
 
 def test_default_prompt_without_persona_prompt():
     assert build_instructions({"name": "기본 페르소나", "prompt": None}) == DEFAULT_PROMPT
+
+
+@pytest.mark.parametrize("name", ["ticket", "%74icket", "tick%65t"])
+def test_ticket_is_hidden_in_access_log(name):
+    import logging
+
+    from uvicorn.logging import AccessFormatter
+
+    record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                               ("127.0.0.1", "GET", f"/ws/ai-calls/1?{name}=secret.value&a=1", "1.1", 404), None)
+    TicketRedactor().filter(record)
+    line = AccessFormatter().format(record)
+    assert "secret.value" not in line
+    assert "a=1" in line
