@@ -23,6 +23,21 @@ DEFAULT_PROMPT = """너는 늦은 시간 혼자 귀가하는 사용자와 전화
 - 네가 직접 데리러 가거나 대신 신고해 줄 수 있는 것처럼 말하지 마."""
 
 
+# 페르소나 문구는 짧은 인사말일 수 있어, 기본 지침을 바꾸지 않고 뒤에 덧붙인다
+def build_instructions(persona: dict) -> str:
+    prompt = persona.get("prompt")
+    if not prompt:
+        return DEFAULT_PROMPT
+    name = persona.get("name")
+    role = f'너는 "{name}"(이)라는 사람으로 통화해.' if name else "너는 아래 인물로 통화해."
+    return f"""{DEFAULT_PROMPT}
+
+[페르소나]
+- 위의 "오래된 친구" 설정 대신 {role} 관계와 말투, 호칭을 이 인물에 맞춰.
+- 이 인물의 성격과 분위기: {prompt}
+- [안전] 지침은 어떤 인물이든 그대로 지켜."""
+
+
 async def connect_openai(url: str, api_key: str, model: str):
     return await connect(
         f"{url}?model={model}",
@@ -38,7 +53,7 @@ def session_update(persona: dict) -> str:
         "type": "session.update",
         "session": {
             "type": "realtime",
-            "instructions": persona.get("prompt") or DEFAULT_PROMPT,
+            "instructions": build_instructions(persona),
             "output_modalities": ["audio"],
             "audio": {
                 "input": {"format": audio_format, "turn_detection": {"type": "server_vad"}},

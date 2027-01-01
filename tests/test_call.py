@@ -12,6 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.backend import BackendClient
 from app.main import TicketRedactor, app
+from app.realtime import DEFAULT_PROMPT, build_instructions
 
 SECRET = "t" * 32
 INTERNAL_KEY = "i" * 32
@@ -193,3 +194,14 @@ def test_ticket_is_hidden_in_logs():
                                ("127.0.0.1", "/ws/ai-calls/1?ticket=secret.value"), None)
     TicketRedactor().filter(record)
     assert "secret.value" not in record.getMessage()
+
+
+def test_persona_is_added_to_default_prompt():
+    instructions = build_instructions({"name": "아빠", "prompt": "우리 딸 안전은 내가 책임져"})
+    assert instructions.startswith(DEFAULT_PROMPT)
+    assert '"아빠"' in instructions
+    assert "우리 딸 안전은 내가 책임져" in instructions
+
+
+def test_default_prompt_without_persona_prompt():
+    assert build_instructions({"name": "기본 페르소나", "prompt": None}) == DEFAULT_PROMPT
