@@ -24,15 +24,21 @@ DEFAULT_PROMPT = """너는 늦은 시간 혼자 귀가하는 사용자와 전화
 
 
 # 페르소나 문구는 짧은 인사말일 수 있어, 기본 지침을 바꾸지 않고 뒤에 덧붙인다
-def build_instructions(persona: dict) -> str:
+def build_instructions(persona: dict, user_name: str | None = None) -> str:
+    sections = [DEFAULT_PROMPT]
+    if user_name:
+        sections.append(f"""[상대]
+- 통화하는 상대의 이름은 "{user_name}"이야. 첫 인사처럼 자연스러운 때에 가끔 이름을 불러. 매번 부르지는 마.""")
     prompt = persona.get("prompt")
-    if not prompt:
-        return DEFAULT_PROMPT
+    if prompt:
+        sections.append(_persona_section(persona, prompt))
+    return "\n\n".join(sections)
+
+
+def _persona_section(persona: dict, prompt: str) -> str:
     name = persona.get("name")
     role = f'너는 "{name}"(이)라는 사람으로 통화해.' if name else "너는 아래 인물로 통화해."
-    return f"""{DEFAULT_PROMPT}
-
-[페르소나]
+    return f"""[페르소나]
 - 위의 "오래된 친구" 설정 대신 {role} 관계와 말투, 호칭을 이 인물에 맞춰.
 - 이 인물의 성격과 분위기: {prompt}
 - [안전] 지침은 어떤 인물이든 그대로 지켜."""
@@ -47,13 +53,13 @@ async def connect_openai(url: str, api_key: str, model: str):
 
 
 # 음성은 앱과 같은 PCM16 24kHz 모노를 그대로 주고받는다. 전사는 켜지 않는다
-def session_update(persona: dict) -> str:
+def session_update(persona: dict, user_name: str | None = None) -> str:
     audio_format = {"type": "audio/pcm", "rate": 24000}
     return json.dumps({
         "type": "session.update",
         "session": {
             "type": "realtime",
-            "instructions": build_instructions(persona),
+            "instructions": build_instructions(persona, user_name),
             "output_modalities": ["audio"],
             "audio": {
                 "input": {"format": audio_format, "turn_detection": {"type": "server_vad"}},

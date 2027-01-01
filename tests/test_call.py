@@ -77,7 +77,7 @@ class Server:
         assert request.headers["X-Internal-Key"] == INTERNAL_KEY
         if request.method == "GET":
             return httpx.Response(self.context_status, json={"data": {
-                "model": "gpt-realtime", "maxDurationSeconds": 300,
+                "userName": "다은", "model": "gpt-realtime", "maxDurationSeconds": 300,
                 "persona": {"aiPersonaId": 1, "name": "민지", "prompt": None, "voice": None}, "safety": None}})
         self.reports.append(json.loads(request.content))
         return httpx.Response(200, json={"data": {}})
@@ -145,7 +145,7 @@ def test_audio_is_relayed_and_usage_reported(server):
     assert server.openai.closed
     session = server.openai.sent[0]["session"]
     assert session["audio"]["output"]["voice"] == "marin"
-    assert session["instructions"]
+    assert '"다은"' in session["instructions"]
     assert server.openai.sent[1] == {"type": "response.create"}
     assert server.openai.sent[2]["audio"] == base64.b64encode(b"\x01\x02").decode()
 
@@ -219,6 +219,13 @@ def test_persona_is_added_to_default_prompt():
     assert instructions.startswith(DEFAULT_PROMPT)
     assert '"아빠"' in instructions
     assert "우리 딸 안전은 내가 책임져" in instructions
+
+
+def test_user_name_is_added_with_persona():
+    instructions = build_instructions({"name": "아빠", "prompt": "우리 딸 안전은 내가 책임져"}, "다은")
+    assert instructions.startswith(DEFAULT_PROMPT)
+    assert '"다은"' in instructions
+    assert '"아빠"' in instructions
 
 
 def test_default_prompt_without_persona_prompt():

@@ -40,7 +40,7 @@ async def run_call(app_ws: WebSocket, ticket: Ticket, backend: BackendClient, co
     try:
         async with asyncio.timeout(SETUP_TIMEOUT_SECONDS):
             openai_ws = await connect_realtime(context["model"])
-            await openai_ws.send(session_update(context["persona"]))
+            await openai_ws.send(session_update(context["persona"], context.get("userName")))
             await _wait_session_updated(openai_ws)
             # 전화를 받은 것처럼 AI가 먼저 말한다
             await openai_ws.send(json.dumps({"type": "response.create"}))
