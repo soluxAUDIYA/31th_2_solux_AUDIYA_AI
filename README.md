@@ -50,11 +50,17 @@ python tools/talk.py --trip-id 1
 | --- | --- | --- |
 | 서버 → 앱 | `{"type":"ready"}` | 이제 음성을 보내면 된다 |
 | 서버 → 앱 | `{"type":"interrupt"}` | 사용자가 말을 시작했으니 재생을 멈춘다 |
-| 서버 → 앱 | `{"type":"closed","reason":"..."}` | 통화 종료 (`USER_END`, `TIME_LIMIT`, `ERROR`) |
+| 서버 → 앱 | `{"type":"closed","reason":"..."}` | 통화 종료 (`USER_END`, `TIME_LIMIT`, `TRIP_END`, `DISCONNECTED`, `ERROR`) |
 | 서버 → 앱 | `{"type":"error","code":"CONTEXT_UNAVAILABLE"}` | 통화를 시작할 수 없다 |
 | 앱 → 서버 | `{"type":"end"}` | 통화 끊기 |
 
 티켓이 틀렸거나 만료됐거나 이미 쓴 것이면 접속이 403으로 거절된다.
+
+## 내부 API (백엔드 전용)
+`POST /internal/ai-calls/{aiCallSessionId}/close` (헤더 `X-Internal-Key`)
+
+진행 중인 통화를 끊는다. 요청은 `{"reason": "TRIP_END"}`이고 `USER_END`, `TRIP_END`, `DISCONNECTED`를 받는다.
+없거나 이미 끝난 통화도 200이다. 통화 목록은 메모리에 두므로 서버 1대를 전제로 한다.
 
 ## 데이터
 AI 허브 "위급상황 음성/음향" 데이터를 사용한다. 데이터는 레포에 올리지 않는다.

@@ -19,47 +19,93 @@ SETUP_TIMEOUT_SECONDS = 10
 USAGE_DRAIN_TIMEOUT_SECONDS = 2
 
 
+# 진행 중인 통화 목록. 백엔드의 종료 요청을 해당 통화에 전달한다
+# 메모리에 두므로 서버를 여러 대로 늘리면 요청이 통화를 가진 서버로 가도록 바꿔야 한다
+class ActiveCalls:
+    def __init__(self):
+        self._stops: dict[int, asyncio.Future[str]] = {}
+
+    def add(self, session_id: int) -> asyncio.Future[str]:
+        stop = asyncio.get_running_loop().create_future()
+        self._stops[session_id] = stop
+        return stop
+
+    def remove(self, session_id: int, stop: asyncio.Future[str]) -> None:
+        if self._stops.get(session_id) is stop:
+            del self._stops[session_id]
+
+    # 진행 중인 통화가 없거나 이미 종료를 요청했으면 False
+    def close(self, session_id: int, reason: str) -> bool:
+        stop = self._stops.get(session_id)
+        if stop is None or stop.done():
+            return False
+        stop.set_result(reason)
+        return True
+
+
 # 통화 한 건: 설정 조회 -> OpenAI 연결 -> 음성 중계 -> 종료 보고
 # 음성, 전사, 페르소나 프롬프트, 안전 설정은 로그에 남기지 않는다
-async def run_call(app_ws: WebSocket, ticket: Ticket, backend: BackendClient, connect_realtime) -> None:
+async def run_call(app_ws: WebSocket, ticket: Ticket, backend: BackendClient, connect_realtime,
+                   calls: ActiveCalls) -> None:
     session_id = ticket.ai_call_session_id
-    try:
-        context = await backend.get_context(session_id)
-    except (httpx.HTTPError, KeyError, ValueError) as e:
-        status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
-        log.warning("통화 설정 조회 실패: aiCallSessionId=%s status=%s", session_id, status)
-        await _finish_app(app_ws, {"type": "error", "code": "CONTEXT_UNAVAILABLE"})
-        # 이미 끝났거나 없는 통화는 보고하지 않는다
-        if status not in (404, 409):
-            await backend.complete(session_id, "ERROR", Usage().as_report())
-        return
-
+    # 연결을 준비하는 중에 온 종료 요청도 받을 수 있게 가장 먼저 등록한다
+    stop = calls.add(session_id)
     usage = Usage()
     reason = "ERROR"
     openai_ws = None
-    try:
+    context_failed = False
+    report = True
+
+    async def talk() -> str:
+        nonlocal openai_ws, context_failed, report
+        try:
+            context = await backend.get_context(session_id)
+        except (httpx.HTTPError, KeyError, ValueError) as e:
+            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+            log.warning("통화 설정 조회 실패: aiCallSessionId=%s status=%s", session_id, status)
+            context_failed = True
+            # 이미 끝났거나 없는 통화는 보고하지 않는다
+            report = status not in (404, 409)
+            return "ERROR"
+
         async with asyncio.timeout(SETUP_TIMEOUT_SECONDS):
             openai_ws = await connect_realtime(context["model"])
             await openai_ws.send(session_update(context["persona"], context.get("userName")))
             await _wait_session_updated(openai_ws)
+            # 준비가 끝나는 순간에 온 종료 요청은 취소가 닿기 전이므로 직접 확인한다
+            if stop.done():
+                return stop.result()
             # 전화를 받은 것처럼 AI가 먼저 말한다
             await openai_ws.send(json.dumps({"type": "response.create"}))
         await app_ws.send_json({"type": "ready"})
 
         limit = min(ticket.max_duration_seconds, context["maxDurationSeconds"])
-        reason = await _relay(app_ws, openai_ws, usage, limit)
+        return await _relay(app_ws, openai_ws, usage, limit)
+
+    talking = asyncio.create_task(talk())
+    try:
+        # 통화가 스스로 끝나거나 종료 요청이 올 때까지 기다린다
+        await asyncio.wait([talking, stop], return_when=asyncio.FIRST_COMPLETED)
+        reason = talking.result() if talking.done() else stop.result()
     except WebSocketDisconnect:
         reason = "DISCONNECTED"
     except Exception as e:
         # 예외 메시지에는 주고받은 내용이 섞일 수 있어 종류만 남긴다
         log.warning("통화 중 오류: aiCallSessionId=%s error=%s", session_id, type(e).__name__)
     finally:
+        talking.cancel()
+        await asyncio.gather(talking, return_exceptions=True)
+        calls.remove(session_id, stop)
         # 앱은 바로 끊고, 사용량은 그 뒤에 마저 모은다
-        await _finish_app(app_ws, {"type": "closed", "reason": reason})
+        if context_failed:
+            await _finish_app(app_ws, {"type": "error", "code": "CONTEXT_UNAVAILABLE"})
+        else:
+            await _finish_app(app_ws, {"type": "closed", "reason": reason})
         if openai_ws is not None:
             await _drain_usage(openai_ws, usage)
             await openai_ws.close()
-        await backend.complete(session_id, reason, usage.as_report())
+        if report:
+            await backend.complete(session_id, reason, usage.as_report())
 
 
 async def _wait_session_updated(openai_ws) -> None:

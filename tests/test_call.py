@@ -263,3 +263,63 @@ def test_failed_response_is_logged_without_message(caplog):
         "error": {"type": "insufficient_quota", "code": "quota", "message": "secret detail"}}}})
     assert "insufficient_quota" in caplog.text
     assert "secret detail" not in caplog.text
+
+
+def close_call(server, sid=1, reason="TRIP_END", key=INTERNAL_KEY):
+    headers = {} if key is None else {"X-Internal-Key": key}
+    return server.client.post(f"/internal/ai-calls/{sid}/close", json={"reason": reason}, headers=headers)
+
+
+def test_close_ends_the_call(server):
+    with connect(server, make_ticket()) as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        assert close_call(server).json() == {"closed": True}
+        assert ws.receive_json() == {"type": "closed", "reason": "TRIP_END"}
+    assert wait_report(server)["endReason"] == "TRIP_END"
+    assert server.openai.closed
+    assert close_call(server).json() == {"closed": False}
+
+
+def test_close_while_connecting_never_starts_the_call(server):
+    async def never_connects(model):
+        await asyncio.Event().wait()
+
+    app.state.connect_realtime = never_connects
+    with connect(server, make_ticket()) as ws:
+        assert close_call(server, reason="DISCONNECTED").json() == {"closed": True}
+        assert ws.receive_json() == {"type": "closed", "reason": "DISCONNECTED"}
+    assert wait_report(server)["endReason"] == "DISCONNECTED"
+    assert server.openai.sent == []
+
+
+def test_close_only_ends_the_requested_call(server):
+    with connect(server, make_ticket()) as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        assert close_call(server, sid=2).json() == {"closed": False}
+        ws.send_json({"type": "end"})
+        assert ws.receive_json() == {"type": "closed", "reason": "USER_END"}
+
+
+@pytest.mark.parametrize("key", [None, "", "x" * 32])
+def test_close_requires_internal_key(server, key):
+    assert close_call(server, key=key).status_code == 401
+
+
+def test_close_rejects_unknown_reason(server):
+    assert close_call(server, reason="TIME_LIMIT").status_code == 422
+
+
+def test_close_just_as_setup_finishes_never_starts_the_call(server):
+    send = server.openai.send
+
+    # session.updated를 돌려주기 직전에 종료 요청이 오게 한다
+    async def close_then_send(raw):
+        if json.loads(raw)["type"] == "session.update":
+            app.state.calls.close(1, "TRIP_END")
+        await send(raw)
+
+    server.openai.send = close_then_send
+    with connect(server, make_ticket()) as ws:
+        assert ws.receive_json() == {"type": "closed", "reason": "TRIP_END"}
+    assert wait_report(server)["endReason"] == "TRIP_END"
+    assert {"type": "response.create"} not in server.openai.sent
