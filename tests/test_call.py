@@ -307,3 +307,19 @@ def test_close_requires_internal_key(server, key):
 
 def test_close_rejects_unknown_reason(server):
     assert close_call(server, reason="TIME_LIMIT").status_code == 422
+
+
+def test_close_just_as_setup_finishes_never_starts_the_call(server):
+    send = server.openai.send
+
+    # session.updated를 돌려주기 직전에 종료 요청이 오게 한다
+    async def close_then_send(raw):
+        if json.loads(raw)["type"] == "session.update":
+            app.state.calls.close(1, "TRIP_END")
+        await send(raw)
+
+    server.openai.send = close_then_send
+    with connect(server, make_ticket()) as ws:
+        assert ws.receive_json() == {"type": "closed", "reason": "TRIP_END"}
+    assert wait_report(server)["endReason"] == "TRIP_END"
+    assert {"type": "response.create"} not in server.openai.sent

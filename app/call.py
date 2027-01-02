@@ -72,6 +72,9 @@ async def run_call(app_ws: WebSocket, ticket: Ticket, backend: BackendClient, co
             openai_ws = await connect_realtime(context["model"])
             await openai_ws.send(session_update(context["persona"], context.get("userName")))
             await _wait_session_updated(openai_ws)
+            # 준비가 끝나는 순간에 온 종료 요청은 취소가 닿기 전이므로 직접 확인한다
+            if stop.done():
+                return stop.result()
             # 전화를 받은 것처럼 AI가 먼저 말한다
             await openai_ws.send(json.dumps({"type": "response.create"}))
         await app_ws.send_json({"type": "ready"})
